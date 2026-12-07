@@ -46,9 +46,15 @@ export const Route = createFileRoute('/api/ai/speaking')({
                 ? [system, { role: 'user' as const, content: 'Please greet me and ask the first question about the topic.' }]
                 : [system, ...history]
 
+          // Клиент может нажать «Стоп» до обращения к модели — тогда не тратим токены
+          if (request.signal.aborted) {
+            return new Response(null, { status: 499 })
+          }
+
           // Стриминг: клиент получает токены по мере генерации,
-          // а не ждёт полный ответ
-          const stream = await provider.streamQuery(withSystem)
+          // а не ждёт полный ответ. request.signal прерывает запрос к OpenRouter,
+          // если клиент отменил fetch.
+          const stream = await provider.streamQuery(withSystem, { signal: request.signal })
 
           return new Response(stream, {
             headers: {
@@ -57,6 +63,9 @@ export const Route = createFileRoute('/api/ai/speaking')({
             },
           })
         } catch (error: any) {
+          if (request.signal.aborted) {
+            return new Response(null, { status: 499 })
+          }
           console.error('[API /ai/speaking] Error:', error)
           return Response.json(
             { error: error.message || 'An unexpected error occurred' },

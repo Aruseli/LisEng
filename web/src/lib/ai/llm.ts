@@ -53,38 +53,71 @@ interface ProviderOptions {
 const REQUEST_TIMEOUT_MS = 30_000
 const MAX_ATTEMPTS = 3
 
-function sleep(ms: number) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function abortError(signal?: AbortSignal | null) {
+  const reason = signal?.reason
+  return reason instanceof Error ? reason : new DOMException('The operation was aborted', 'AbortError')
+}
+
+function sleep(ms: number, signal?: AbortSignal | null) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError(signal))
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(abortError(signal))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** Объединяет таймаут с внешним сигналом отмены (например, request.signal клиента) */
+function withTimeout(signal: AbortSignal | null | undefined, ms: number): AbortSignal {
+  const timeout = AbortSignal.timeout(ms)
+  if (!signal) return timeout
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([signal, timeout])
+  const controller = new AbortController()
+  const abort = (s: AbortSignal) => () => controller.abort(s.reason)
+  if (signal.aborted) controller.abort(signal.reason)
+  signal.addEventListener('abort', abort(signal), { once: true })
+  timeout.addEventListener('abort', abort(timeout), { once: true })
+  return controller.signal
 }
 
 /**
  * fetch с таймаутом (30с) и retry с экспоненциальным backoff
  * (500мс, 1500мс) на сетевых ошибках, 429 и 5xx.
+ * Если передан init.signal и он сработал — запрос прерывается сразу, без повторов.
  */
 async function fetchWithRetry(
   url: string,
   init: RequestInit,
   label: string,
 ): Promise<Response> {
+  const external = init.signal
   let lastError: unknown
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    if (external?.aborted) throw abortError(external)
     try {
       const res = await fetch(url, {
         ...init,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: withTimeout(external, REQUEST_TIMEOUT_MS),
       })
       const retryable = res.status === 429 || res.status >= 500
       if (retryable && attempt < MAX_ATTEMPTS - 1) {
         console.warn(`[AI] ${label} HTTP ${res.status}, retry ${attempt + 1}/${MAX_ATTEMPTS - 1}`)
-        await sleep(500 * 2 ** attempt + Math.random() * 200)
+        await sleep(500 * 2 ** attempt + Math.random() * 200, external)
         continue
       }
       return res
     } catch (error) {
+      if (external?.aborted) throw abortError(external)
       lastError = error
       if (attempt < MAX_ATTEMPTS - 1) {
         console.warn(`[AI] ${label} network error, retry ${attempt + 1}/${MAX_ATTEMPTS - 1}:`, error)
-        await sleep(500 * 2 ** attempt + Math.random() * 200)
+        await sleep(500 * 2 ** attempt + Math.random() * 200, external)
         continue
       }
     }
@@ -181,11 +214,16 @@ export class OpenRouterProvider {
    * Retry покрывает только установление соединения — обрыв посреди стрима
    * не перезапрашивается (частичный ответ уже ушёл клиенту).
    */
-  async streamQuery(messages: AIMessage[]): Promise<ReadableStream<Uint8Array>> {
+  async streamQuery(
+    messages: AIMessage[],
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<ReadableStream<Uint8Array>> {
+    const { signal } = opts
     const res = await fetchWithRetry(this.url, {
       method: 'POST',
       headers: this.headers(),
       body: this.buildBody(messages, true),
+      signal,
     }, this.label)
     if (!res.ok) {
       throw new Error(`${this.label} HTTP ${res.status}: ${await res.text()}`)
@@ -225,6 +263,8 @@ export class OpenRouterProvider {
           }
           controller.close()
         } catch (error) {
+          // Клиент нажал «Стоп» / ушёл — это не ошибка
+          if (signal?.aborted) return
           console.error(`[AI] ${label} stream оборвался:`, error)
           controller.error(error)
         }

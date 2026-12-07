@@ -1,4 +1,3 @@
-
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useHasyx } from '@/lib/compat/hasyx';
 
@@ -74,6 +73,8 @@ export function useAISession({
   const kickoffStartedRef = useRef(false);
   const initialMessagesRef = useRef<Message[]>(initialMessages);
   const isLoadedFromSessionRef = useRef<boolean>(false);
+  // Контроллер текущего запроса к AI — позволяет остановить генерацию
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     // Не перезаписывать сообщения, если они уже загружены из сессии
@@ -126,6 +127,12 @@ export function useAISession({
     setMessages(nextMessages);
     setIsLoading(true);
 
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    // Накопленный текст стрима — нужен, чтобы сохранить частичный ответ при остановке
+    let partial = '';
+
     try {
       await ensureSession();
 
@@ -160,6 +167,7 @@ export function useAISession({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
+        signal: controller.signal,
       });
 
       if (!response.ok) {
@@ -224,6 +232,7 @@ export function useAISession({
         const contentType = response.headers.get('content-type');
         if (contentType?.includes('text/plain')) {
           aiText = await streamText(response, (acc) => {
+            partial = acc;
             setMessages([
               ...nextMessages,
               {
@@ -255,6 +264,17 @@ export function useAISession({
         });
       }
     } catch (error: any) {
+      if (controller.signal.aborted) {
+        // Пользователь остановил генерацию: оставляем то, что успело прийти
+        const stopped: Message[] = partial.trim()
+          ? [...nextMessages, { role: 'assistant', content: partial, timestamp: new Date().toISOString() }]
+          : nextMessages;
+        setMessages(stopped);
+        if (sessionId && hasyx) {
+          await updateAISession(hasyx, sessionId, { conversation: stopped }).catch(() => {});
+        }
+        return;
+      }
       console.error('Failed to send message:', error);
       const errorMessage: Message = {
         role: 'assistant',
@@ -263,7 +283,10 @@ export function useAISession({
       };
       setMessages((prev) => [...prev, errorMessage]);
     } finally {
-      setIsLoading(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsLoading(false);
+      }
     }
   }, [type, topic, level, instructionLanguage, messages, ensureSession, hasyx, sessionId, userId]);
 
@@ -277,9 +300,14 @@ export function useAISession({
     kickoffStartedRef.current = true;
 
     setIsLoading(true);
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let partial = '';
     try {
       const response = await fetch('/api/ai/speaking', {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           kickoff: true,
@@ -294,6 +322,7 @@ export function useAISession({
       }
       // kickoff тоже стримится — показываем приветствие по мере генерации
       const aiText = await streamText(response, (acc) => {
+        partial = acc;
         setMessages([
           {
             role: 'assistant',
@@ -312,10 +341,26 @@ export function useAISession({
         await updateAISession(hasyx, session.id, { conversation: [aiMessage] });
       }
     } catch (error: any) {
+      if (controller.signal.aborted) {
+        // Остановлено пользователем: сохраняем частичное приветствие, повторный kickoff не запускаем
+        if (partial.trim()) {
+          const aiMessage: Message = { role: 'assistant', content: partial, timestamp: new Date().toISOString() };
+          setMessages([aiMessage]);
+          if (hasyx) {
+            await updateAISession(hasyx, session.id, { conversation: [aiMessage] }).catch(() => {});
+          }
+        } else {
+          setMessages([]);
+        }
+        return;
+      }
       console.error('Failed to kickoff AI session:', error);
       kickoffStartedRef.current = false;
     } finally {
-      setIsLoading(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsLoading(false);
+      }
     }
   }, [ensureSession, type, level, instructionLanguage, hasyx]);
 
@@ -340,6 +385,13 @@ export function useAISession({
     [hasyx, sessionId, messages]
   );
 
+  const stopGeneration = useCallback(() => {
+    abortRef.current?.abort();
+  }, []);
+
+  // Прерываем запрос при размонтировании (уход со страницы)
+  useEffect(() => () => abortRef.current?.abort(), []);
+
   const resetSession = useCallback(() => {
     setSessionId(null);
     setMessages([]);
@@ -350,6 +402,7 @@ export function useAISession({
     isLoading,
     startSession,
     sendMessage,
+    stopGeneration,
     endSession,
     resetSession,
     suggestedPrompt,

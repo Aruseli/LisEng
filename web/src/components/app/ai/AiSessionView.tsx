@@ -44,7 +44,7 @@ export function AiSessionView({
     task?.title ??
     (kind === 'speaking' ? 'Ролевая игра' : kind === 'voice' ? 'Голосовые сообщения' : 'Практика с AI')
 
-  const { messages, isLoading, startSession, sendMessage, hasSession } = useAISession({
+  const { messages, isLoading, startSession, sendMessage, stopGeneration, hasSession } = useAISession({
     userId,
     type: sessionType,
     topic,
@@ -131,6 +131,7 @@ export function AiSessionView({
       isLoading={isLoading}
       suggestedPrompt={suggested}
       onSendMessage={sendMessage}
+      onStop={stopGeneration}
     />
   )
 }
